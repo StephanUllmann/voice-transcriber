@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Voice Transcriber</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="header">
+      <div class="brand">
+        <img src="icons/icon32.png" alt="" class="brand-icon" width="22" height="22" />
+        <span class="brand-title">Voice Transcriber</span>
+      </div>
+      <div id="server-pill" class="pill pill-muted" title="Status des lokalen Transkriptions-Servers">
+        <span class="pill-dot"></span>
+        <span id="server-label">Prüfe…</span>
+      </div>
+    </header>
+
+    <main class="content">
+      <section id="tab-notice" class="notice hidden"></section>
+
+      <section class="action-card">
+        <button id="transcribe-btn" class="primary-btn" disabled>
+          <span class="btn-title">Gerade gestartete Sprachnachricht transkribieren</span>
+          <span id="latest-meta" class="btn-subtitle">Tippe eine Sprachnachricht kurz an und pausiere sie wieder</span>
+        </button>
+      </section>
+
+      <section id="recent-section" class="recent-section hidden">
+        <div class="section-label">Weitere gestartete Sprachnachrichten</div>
+        <ul id="recent-list" class="recent-list"></ul>
+      </section>
+
+      <section id="busy-card" class="busy-card hidden">
+        <span class="spinner" aria-hidden="true"></span>
+        <span>Transkribiere lokal mit Parakeet…</span>
+      </section>
+
+      <section id="result-card" class="result-card hidden">
+        <div class="result-header">
+          <span id="result-status" class="result-status">Transkript</span>
+          <span id="result-meta" class="result-meta"></span>
+        </div>
+        <textarea id="result-text" class="result-text" rows="5" readonly></textarea>
+        <div class="result-actions">
+          <button id="copy-btn" class="secondary-btn">Erneut kopieren</button>
+          <span id="copy-feedback" class="copy-feedback"></span>
+        </div>
+      </section>
+
+      <section id="error-card" class="error-card hidden">
+        <div class="error-title">Fehler</div>
+        <div id="error-text" class="error-text"></div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span>Shortcut: <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd></span>
+      <span id="engine-label">lokal</span>
+    </footer>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

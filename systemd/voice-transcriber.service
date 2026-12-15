@@ -1,0 +1,13 @@
+[Unit]
+Description=Voice Transcriber local speech-to-text server (voxtype)
+After=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/coding/kustomization/voice-transcriber
+ExecStart=/usr/bin/python3 -m server.app --host 127.0.0.1 --port 8765
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target
