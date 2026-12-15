@@ -3,16 +3,27 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import tempfile
 import threading
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from unittest import mock
 
 from server.app import create_server, is_allowed_origin
+from server.formatter import (
+    MessageMetadata,
+    apply_breaks,
+    build_header,
+    format_paragraphs,
+    format_transcript,
+    heuristic_breaks,
+    split_sentences,
+)
 from server.outputs import copy_to_clipboard
 from server.transcriber import (
     TranscriptionResult,
@@ -141,6 +152,11 @@ class HttpServerTests(unittest.TestCase):
                 "Origin": ext_origin,
                 "Content-Type": "audio/ogg",
                 "X-Source-Site": "whatsapp",
+                "X-Sender": urllib.parse.quote("Jörg Müller"),
+                "X-Chat-Title": urllib.parse.quote("Projektgruppe"),
+                "X-Message-Datetime": urllib.parse.quote("15.12.2026, 14:23"),
+                "X-Include-Header": "true",
+                "X-Format-Paragraphs": "false",
                 "X-Copy-To-Clipboard": "false",
                 "X-Notify": "false",
             },
@@ -151,6 +167,11 @@ class HttpServerTests(unittest.TestCase):
             payload = json.loads(res.read().decode("utf-8"))
 
         self.assertTrue(payload["ok"])
+        self.assertEqual(
+            payload["header"],
+            "Jörg Müller (Projektgruppe) · 15.12.2026, 14:23 (WhatsApp)",
+        )
+        self.assertTrue(payload["text"].startswith(payload["header"] + "\n\n"))
         self.assertIn("22 Bytes", payload["text"])
         self.assertEqual(payload["source"], "whatsapp")
         self.assertFalse(payload["copied"])
@@ -161,6 +182,99 @@ class HttpServerTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(req, timeout=5)
         self.assertEqual(ctx.exception.code, 403)
+
+
+class FormatterTests(unittest.TestCase):
+    def test_build_header_variants(self) -> None:
+        direct = build_header(
+            MessageMetadata(
+                source="telegram",
+                sender="Anna",
+                chat_title="Anna",
+                message_datetime="15.12.2026, 09:45",
+            )
+        )
+        self.assertEqual(direct, "Anna · 15.12.2026, 09:45 (Telegram)")
+
+        group = build_header(
+            MessageMetadata(
+                source="whatsapp",
+                sender="Max",
+                chat_title="Familie",
+                message_datetime="15.12.2026, 10:15",
+            )
+        )
+        self.assertEqual(group, "Max (Familie) · 15.12.2026, 10:15 (WhatsApp)")
+
+        outgoing = build_header(
+            MessageMetadata(
+                source="telegram",
+                sender="Ich",
+                chat_title="Anna",
+                message_datetime="15.12.2026, 11:00",
+                is_outgoing=True,
+            )
+        )
+        self.assertEqual(outgoing, "Ich → Anna · 15.12.2026, 11:00 (Telegram)")
+
+    def test_split_sentences_keeps_german_abbreviations(self) -> None:
+        text = (
+            "Wir treffen uns z. B. am 15.12.2026 bei Dr. Weber. "
+            "Bring bitte die Unterlagen mit! Kommst du pünktlich?"
+        )
+        sentences = split_sentences(text)
+        self.assertEqual(len(sentences), 3)
+        self.assertIn("z. B.", sentences[0])
+        self.assertIn("Dr. Weber.", sentences[0])
+
+    def test_heuristic_breaks_on_topic_shift_and_preserves_every_word(self) -> None:
+        text = (
+            "Hey, ich wollte dir kurz wegen morgen schreiben. "
+            "Wir schaffen es wahrscheinlich erst gegen sechzehn Uhr. "
+            "Ach ja, und wegen dem Urlaub nächste Woche müssen wir noch das Hotel buchen. "
+            "Ich fand die kleine Pension am See richtig gut. "
+            "Sag mir einfach heute Abend kurz Bescheid, wie es dir passt."
+        )
+        sentences = split_sentences(text)
+        breaks = heuristic_breaks(sentences)
+        self.assertIn(3, breaks)
+        formatted = apply_breaks(sentences, breaks)
+        self.assertIn("\n\nAch ja,", formatted)
+        self.assertEqual(re.sub(r"\s+", " ", formatted), re.sub(r"\s+", " ", text))
+
+    def test_format_paragraphs_uses_ollama_and_falls_back_cleanly(self) -> None:
+        long_text = (
+            "Erster Satz über das Meeting morgen Nachmittag im Büro. "
+            "Zweiter Satz mit weiteren Details zur Agenda und den Teilnehmern. "
+            "Dritter Satz über ein komplett anderes Thema nämlich die Urlaubsplanung im Sommer. "
+            "Vierter Satz zu den Flügen und dem möglichen Abreisedatum im Juli."
+        )
+        with mock.patch("server.formatter.ollama_semantic_breaks", return_value=[3]):
+            body, mode = format_paragraphs(long_text, use_ollama=True)
+        self.assertEqual(mode, "ollama")
+        self.assertEqual(len(body.split("\n\n")), 2)
+        self.assertEqual(re.sub(r"\s+", " ", body), re.sub(r"\s+", " ", long_text))
+
+        with mock.patch("server.formatter.ollama_semantic_breaks", return_value=None):
+            body_fb, mode_fb = format_paragraphs(long_text, use_ollama=True)
+        self.assertEqual(mode_fb, "heuristic")
+        self.assertEqual(re.sub(r"\s+", " ", body_fb), re.sub(r"\s+", " ", long_text))
+
+    def test_format_transcript_combines_header_and_body(self) -> None:
+        meta = MessageMetadata(
+            source="whatsapp",
+            sender="Lisa",
+            chat_title="Lisa",
+            message_datetime="15.12.2026, 16:05",
+        )
+        res = format_transcript(
+            "Kurze Nachricht.",
+            meta,
+            include_header=True,
+            structure_paragraphs=True,
+            use_ollama=False,
+        )
+        self.assertEqual(res.text, "Lisa · 15.12.2026, 16:05 (WhatsApp)\n\nKurze Nachricht.")
 
 
 class RealVoxtypeIntegrationTests(unittest.TestCase):

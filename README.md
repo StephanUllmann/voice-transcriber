@@ -54,6 +54,8 @@ Umgebungsvariablen für den Server:
 - `VOICE_TRANSCRIBER_PORT` (Standard: `8765`)
 - `VOXTYPE_BIN` (Standard: bevorzugt `/usr/lib/voxtype/voxtype-onnx-avx512`, sonst `voxtype` aus `PATH`)
 - `VOXTYPE_ENGINE` (optional, z. B. `parakeet` oder `whisper`)
+- `VOICE_TRANSCRIBER_OLLAMA_URL` (Standard: `http://127.0.0.1:11434` für semantische Absätze)
+- `VOICE_TRANSCRIBER_OLLAMA_MODEL` (Standard: `llama3.2:latest`)
 
 ## Tests ausführen
 

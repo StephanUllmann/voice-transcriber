@@ -13,6 +13,8 @@ const engineLabel = document.getElementById("engine-label");
 const tabNotice = document.getElementById("tab-notice");
 const transcribeBtn = document.getElementById("transcribe-btn");
 const latestMeta = document.getElementById("latest-meta");
+const optHeader = document.getElementById("opt-header");
+const optParagraphs = document.getElementById("opt-paragraphs");
 const recentSection = document.getElementById("recent-section");
 const recentList = document.getElementById("recent-list");
 const busyCard = document.getElementById("busy-card");
@@ -58,12 +60,20 @@ function formatSource(source) {
 }
 
 function formatClipSummary(clip) {
-  const parts = [formatSource(clip.source)];
-  if (clip.chatTitle) parts.push(clip.chatTitle);
+  const who = clip.isOutgoing
+    ? clip.chatTitle
+      ? `Ich → ${clip.chatTitle}`
+      : "Ich"
+    : clip.sender || clip.chatTitle || formatSource(clip.source);
+  const parts = [who];
+  if (clip.messageDatetime) {
+    parts.push(clip.messageDatetime);
+  } else {
+    const age = formatAge(clip.capturedAt);
+    if (age) parts.push(age);
+  }
   const dur = formatDuration(clip.durationSec);
   if (dur) parts.push(dur);
-  const age = formatAge(clip.capturedAt);
-  if (age) parts.push(age);
   return parts.join(" · ");
 }
 
@@ -98,12 +108,18 @@ function renderClips() {
       const btn = document.createElement("button");
       btn.className = "recent-item";
       const label = document.createElement("span");
-      label.textContent = clip.chatTitle
-        ? `${formatSource(clip.source)} · ${clip.chatTitle}`
-        : formatSource(clip.source);
+      const who = clip.isOutgoing
+        ? clip.chatTitle
+          ? `Ich → ${clip.chatTitle}`
+          : "Ich"
+        : clip.sender || clip.chatTitle || formatSource(clip.source);
+      label.textContent = who;
       const meta = document.createElement("span");
       meta.className = "recent-meta";
-      meta.textContent = [formatDuration(clip.durationSec), formatAge(clip.capturedAt)]
+      meta.textContent = [
+        clip.messageDatetime || formatAge(clip.capturedAt),
+        formatDuration(clip.durationSec),
+      ]
         .filter(Boolean)
         .join(" · ");
       btn.append(label, meta);
@@ -135,10 +151,14 @@ function renderState({ busy, lastResult }) {
       : "Transkribiert";
     const metaParts = [];
     if (lastResult.source) metaParts.push(formatSource(lastResult.source));
+    if (lastResult.paragraphMode === "ollama") {
+      metaParts.push("Absätze: Ollama");
+    } else if (lastResult.paragraphMode === "heuristic") {
+      metaParts.push("Absätze: lokal");
+    }
     if (lastResult.elapsedSec != null) {
       metaParts.push(`${String(lastResult.elapsedSec).replace(".", ",")} s`);
     }
-    if (lastResult.timestamp) metaParts.push(formatAge(lastResult.timestamp));
     resultMeta.textContent = metaParts.join(" · ");
     resultText.value = lastResult.text || "(Kein gesprochener Text erkannt)";
   } else {
@@ -166,7 +186,11 @@ async function init() {
   const stored = await chrome.storage.local.get({
     busy: false,
     lastResult: null,
+    includeHeader: true,
+    formatParagraphs: true,
   });
+  optHeader.checked = Boolean(stored.includeHeader);
+  optParagraphs.checked = Boolean(stored.formatParagraphs);
   renderState(stored);
 
   const healthPromise = chrome.runtime.sendMessage({ type: "CHECK_HEALTH" });
@@ -231,6 +255,14 @@ async function init() {
 }
 
 transcribeBtn.addEventListener("click", () => startTranscription(null));
+
+optHeader.addEventListener("change", () => {
+  chrome.storage.local.set({ includeHeader: optHeader.checked });
+});
+
+optParagraphs.addEventListener("change", () => {
+  chrome.storage.local.set({ formatParagraphs: optParagraphs.checked });
+});
 
 copyBtn.addEventListener("click", async () => {
   const text = resultText.value;

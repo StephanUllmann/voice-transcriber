@@ -7,10 +7,12 @@ import json
 import logging
 import os
 import re
+import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+from .formatter import MessageMetadata, format_transcript
 from .outputs import detect_clipboard_tool, dispatch_outputs
 from .transcriber import TranscriptionError, VoxtypeTranscriber
 
@@ -38,6 +40,13 @@ def _parse_bool_header(value: str | None, default: bool) -> bool:
     return value.strip().lower() not in ("0", "false", "no", "off")
 
 
+def _decode_header(value: str | None) -> str | None:
+    if not value:
+        return None
+    decoded = urllib.parse.unquote(value).strip()
+    return decoded or None
+
+
 def create_server(
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT,
@@ -59,7 +68,11 @@ def create_server(
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header(
                 "Access-Control-Allow-Headers",
-                "Content-Type, X-Source-Site, X-Copy-To-Clipboard, X-Notify",
+                (
+                    "Content-Type, X-Source-Site, X-Sender, X-Chat-Title, "
+                    "X-Message-Datetime, X-Is-Outgoing, X-Include-Header, "
+                    "X-Format-Paragraphs, X-Use-Ollama, X-Copy-To-Clipboard, X-Notify"
+                ),
             )
 
         def _send_json(self, status: int, payload: dict[str, Any]) -> None:
@@ -155,7 +168,25 @@ def create_server(
 
             audio_bytes = self.rfile.read(content_length)
             mime_type = self.headers.get("Content-Type")
-            source = self.headers.get("X-Source-Site")
+            source = _decode_header(self.headers.get("X-Source-Site"))
+            meta = MessageMetadata(
+                source=source,
+                sender=_decode_header(self.headers.get("X-Sender")),
+                chat_title=_decode_header(self.headers.get("X-Chat-Title")),
+                message_datetime=_decode_header(self.headers.get("X-Message-Datetime")),
+                is_outgoing=_parse_bool_header(
+                    self.headers.get("X-Is-Outgoing"), default=False
+                ),
+            )
+            include_header = _parse_bool_header(
+                self.headers.get("X-Include-Header"), default=True
+            )
+            format_paragraphs_flag = _parse_bool_header(
+                self.headers.get("X-Format-Paragraphs"), default=True
+            )
+            use_ollama_flag = _parse_bool_header(
+                self.headers.get("X-Use-Ollama"), default=True
+            )
             copy_flag = _parse_bool_header(
                 self.headers.get("X-Copy-To-Clipboard"), default=True
             )
@@ -180,8 +211,16 @@ def create_server(
                 )
                 return
 
-            output = dispatch_outputs(
+            formatted = format_transcript(
                 result.text,
+                meta,
+                include_header=include_header,
+                structure_paragraphs=format_paragraphs_flag,
+                use_ollama=use_ollama_flag,
+            )
+
+            output = dispatch_outputs(
+                formatted.text,
                 copy=copy_flag,
                 notify=notify_flag,
                 source=source,
@@ -191,7 +230,10 @@ def create_server(
                 HTTPStatus.OK,
                 {
                     "ok": True,
-                    "text": result.text,
+                    "text": formatted.text,
+                    "raw_text": result.text,
+                    "header": formatted.header,
+                    "paragraph_mode": formatted.paragraph_mode,
                     "copied": output.copied,
                     "clipboard_tool": output.clipboard_tool,
                     "clipboard_error": output.clipboard_error,

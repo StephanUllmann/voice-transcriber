@@ -14,11 +14,18 @@ function isSupportedUrl(url) {
   return typeof url === "string" && SUPPORTED_URL_PREFIXES.some((p) => url.startsWith(p));
 }
 
-async function getServerUrl() {
-  const { serverUrl } = await chrome.storage.local.get({
+function encodeHeaderValue(value) {
+  if (!value) return "";
+  return encodeURIComponent(String(value));
+}
+
+async function getSettings() {
+  return chrome.storage.local.get({
     serverUrl: DEFAULT_SERVER_URL,
+    includeHeader: true,
+    formatParagraphs: true,
+    useOllama: true,
   });
-  return (serverUrl || DEFAULT_SERVER_URL).replace(/\/+$/, "");
 }
 
 function base64ToBytes(base64) {
@@ -62,7 +69,8 @@ async function setState(patch) {
 }
 
 async function checkHealth() {
-  const serverUrl = await getServerUrl();
+  const settings = await getSettings();
+  const serverUrl = (settings.serverUrl || DEFAULT_SERVER_URL).replace(/\/+$/, "");
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 2500);
@@ -100,17 +108,33 @@ async function transcribeFromTab(tabId, clipId = null) {
     }
 
     const audioBytes = base64ToBytes(clipRes.base64);
-    const serverUrl = await getServerUrl();
+    const settings = await getSettings();
+    const serverUrl = (settings.serverUrl || DEFAULT_SERVER_URL).replace(/\/+$/, "");
     const clipMeta = clipRes.clip || {};
+
+    const headers = {
+      "Content-Type": clipMeta.mimeType || "audio/ogg",
+      "X-Source-Site": encodeHeaderValue(clipMeta.source || "browser"),
+      "X-Is-Outgoing": clipMeta.isOutgoing ? "true" : "false",
+      "X-Include-Header": settings.includeHeader ? "true" : "false",
+      "X-Format-Paragraphs": settings.formatParagraphs ? "true" : "false",
+      "X-Use-Ollama": settings.useOllama ? "true" : "false",
+      "X-Copy-To-Clipboard": "true",
+      "X-Notify": "true",
+    };
+    if (clipMeta.sender) {
+      headers["X-Sender"] = encodeHeaderValue(clipMeta.sender);
+    }
+    if (clipMeta.chatTitle) {
+      headers["X-Chat-Title"] = encodeHeaderValue(clipMeta.chatTitle);
+    }
+    if (clipMeta.messageDatetime) {
+      headers["X-Message-Datetime"] = encodeHeaderValue(clipMeta.messageDatetime);
+    }
 
     const response = await fetch(`${serverUrl}/transcribe`, {
       method: "POST",
-      headers: {
-        "Content-Type": clipMeta.mimeType || "audio/ogg",
-        "X-Source-Site": clipMeta.source || "browser",
-        "X-Copy-To-Clipboard": "true",
-        "X-Notify": "true",
-      },
+      headers,
       body: audioBytes,
     });
 
@@ -122,12 +146,16 @@ async function transcribeFromTab(tabId, clipId = null) {
     const result = {
       ok: true,
       text: data.text || "",
+      header: data.header || null,
+      paragraphMode: data.paragraph_mode || null,
       copied: Boolean(data.copied),
       clipboardError: data.clipboard_error || null,
       durationSec: data.duration_sec ?? clipMeta.durationSec ?? null,
       elapsedSec: data.elapsed_sec ?? null,
       source: clipMeta.source || data.source || null,
+      sender: clipMeta.sender || null,
       chatTitle: clipMeta.chatTitle || null,
+      messageDatetime: clipMeta.messageDatetime || null,
       timestamp: Date.now(),
     };
 

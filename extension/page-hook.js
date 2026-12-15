@@ -40,11 +40,13 @@
   /** @type {Map<string, Promise<void>>} */
   const inflightCaptures = new Map();
 
-  /** @type {Array<{ id: string, key: string, source: string, chatTitle: string | null, mimeType: string, sizeBytes: number, durationSec: number | null, capturedAt: number, method: string, blob: Blob }>} */
+  /** @type {Array<{ id: string, key: string, source: string, sender: string | null, chatTitle: string | null, messageDatetime: string | null, isOutgoing: boolean, mimeType: string, sizeBytes: number, durationSec: number | null, capturedAt: number, method: string, blob: Blob }>} */
   const clips = [];
 
   let clipCounter = 0;
   let lastCaptureError = null;
+  /** @type {{ el: Element, at: number } | null} */
+  let lastClickedBubble = null;
 
   function debugLog(...args) {
     try {
@@ -183,11 +185,415 @@
     return el.currentSrc || el.src || sourceChild?.src || "";
   }
 
+  const MONTH_MAP = {
+    januar: 0, jan: 0, january: 0,
+    februar: 1, feb: 1, february: 1,
+    märz: 2, maerz: 2, mär: 2, mar: 2, march: 2,
+    april: 3, apr: 3,
+    mai: 4, may: 4,
+    juni: 5, jun: 5, june: 5,
+    juli: 6, jul: 6, july: 6,
+    august: 7, aug: 7,
+    september: 8, sep: 8, sept: 8,
+    oktober: 9, okt: 9, oct: 9, october: 9,
+    november: 10, nov: 10,
+    dezember: 11, dez: 11, dec: 11, december: 11,
+  };
+
+  const WEEKDAY_MAP = {
+    sonntag: 0, sunday: 0,
+    montag: 1, monday: 1,
+    dienstag: 2, tuesday: 2,
+    mittwoch: 3, wednesday: 3,
+    donnerstag: 4, thursday: 4,
+    freitag: 5, friday: 5,
+    samstag: 6, saturday: 6,
+  };
+
+  function pad2(n) {
+    return String(n).padStart(2, "0");
+  }
+
+  function formatDateDe(date) {
+    return `${pad2(date.getDate())}.${pad2(date.getMonth() + 1)}.${date.getFullYear()}`;
+  }
+
+  function formatDateTimeDe(date) {
+    return `${formatDateDe(date)}, ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+  }
+
+  function normalizeTimeText(raw) {
+    if (!raw) return null;
+    const match = /\b(\d{1,2}):(\d{2})(?:\s*([AaPp][Mm]))?\b/.exec(raw.trim());
+    if (!match) return null;
+    let hours = Number(match[1]);
+    const mins = Number(match[2]);
+    const ampm = match[3]?.toUpperCase();
+    if (mins > 59) return null;
+    if (ampm) {
+      if (hours < 1 || hours > 12) return null;
+      if (ampm === "PM" && hours !== 12) hours += 12;
+      if (ampm === "AM" && hours === 12) hours = 0;
+    } else if (hours > 23) {
+      return null;
+    }
+    return `${pad2(hours)}:${pad2(mins)}`;
+  }
+
+  function parseDateLabel(raw) {
+    if (!raw) return null;
+    const text = raw.trim().replace(/\s+/g, " ");
+    const lower = text.toLowerCase();
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+
+    if (lower === "heute" || lower === "today") return today;
+    if (lower === "gestern" || lower === "yesterday") {
+      return new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
+    }
+
+    if (Object.prototype.hasOwnProperty.call(WEEKDAY_MAP, lower)) {
+      const targetDay = WEEKDAY_MAP[lower];
+      let diff = (today.getDay() - targetDay + 7) % 7;
+      if (diff === 0) diff = 7;
+      return new Date(today.getFullYear(), today.getMonth(), today.getDate() - diff);
+    }
+
+    // DD.MM.YYYY or DD.MM.YY
+    let m = /^(\d{1,2})\.(\d{1,2})\.(\d{2,4})$/.exec(text);
+    if (m) {
+      let year = Number(m[3]);
+      if (year < 100) year += 2000;
+      const d = new Date(year, Number(m[2]) - 1, Number(m[1]));
+      if (!Number.isNaN(d.getTime())) return d;
+    }
+
+    // YYYY-MM-DD
+    m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+    if (m) {
+      const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+      if (!Number.isNaN(d.getTime())) return d;
+    }
+
+    // MM/DD/YYYY (US WhatsApp locale)
+    m = /^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/.exec(text);
+    if (m) {
+      let year = Number(m[3]);
+      if (year < 100) year += 2000;
+      const d = new Date(year, Number(m[1]) - 1, Number(m[2]));
+      if (!Number.isNaN(d.getTime())) return d;
+    }
+
+    // "15. Dezember" / "15. Dezember 2026" / "15 December 2026"
+    m = /^(\d{1,2})\.?\s+([a-zäöü]+)(?:\s+(\d{4}))?$/i.exec(text);
+    if (m && Object.prototype.hasOwnProperty.call(MONTH_MAP, m[2].toLowerCase())) {
+      const day = Number(m[1]);
+      const month = MONTH_MAP[m[2].toLowerCase()];
+      let year = m[3] ? Number(m[3]) : today.getFullYear();
+      let d = new Date(year, month, day);
+      if (!m[3] && d > today) {
+        d = new Date(year - 1, month, day);
+      }
+      if (!Number.isNaN(d.getTime())) return d;
+    }
+
+    // "December 15" / "December 15, 2026"
+    m = /^([a-zäöü]+)\s+(\d{1,2})(?:,?\s+(\d{4}))?$/i.exec(text);
+    if (m && Object.prototype.hasOwnProperty.call(MONTH_MAP, m[1].toLowerCase())) {
+      const month = MONTH_MAP[m[1].toLowerCase()];
+      const day = Number(m[2]);
+      let year = m[3] ? Number(m[3]) : today.getFullYear();
+      let d = new Date(year, month, day);
+      if (!m[3] && d > today) {
+        d = new Date(year - 1, month, day);
+      }
+      if (!Number.isNaN(d.getTime())) return d;
+    }
+
+    return null;
+  }
+
+  function findBubbleFromNode(node) {
+    if (!(node instanceof Element)) return null;
+    const site = detectSite();
+    if (site === "whatsapp") {
+      return (
+        node.closest(".message-in, .message-out") ||
+        node.closest("[data-id]") ||
+        node.closest("[role='row']")
+      );
+    }
+    if (site === "telegram") {
+      return (
+        node.closest(".bubble[data-mid], .bubble[data-timestamp], .bubble") ||
+        node.closest(".Message[data-message-id], .Message")
+      );
+    }
+    return null;
+  }
+
+  function recordBubbleInteraction(event) {
+    try {
+      const bubble = findBubbleFromNode(event.target);
+      if (bubble) {
+        lastClickedBubble = { el: bubble, at: Date.now() };
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  document.addEventListener("pointerdown", recordBubbleInteraction, true);
+  document.addEventListener("click", recordBubbleInteraction, true);
+
+  function extractWhatsappMetadata(bubble, chatTitle) {
+    let sender = null;
+    let dateObj = null;
+    let timeStr = null;
+    const isOutgoing = Boolean(
+      bubble &&
+        (bubble.matches?.(".message-out") ||
+          bubble.closest?.(".message-out") ||
+          bubble.querySelector?.(".message-out"))
+    );
+
+    if (bubble) {
+      // 1) Check data-pre-plain-text if present: "[14:23, 15.12.2026] Name: "
+      const prePlainEl = bubble.matches?.("[data-pre-plain-text]")
+        ? bubble
+        : bubble.querySelector?.("[data-pre-plain-text]");
+      const prePlain = prePlainEl?.getAttribute("data-pre-plain-text") || "";
+      const preMatch = /^\[([^,\]]+),\s*([^\]]+)\]\s*(.+?):\s*$/.exec(prePlain);
+      if (preMatch) {
+        timeStr = normalizeTimeText(preMatch[1]);
+        dateObj = parseDateLabel(preMatch[2]);
+        sender = preMatch[3].trim();
+      }
+
+      // 2) Message send time (prefer msg-meta; avoid voice duration like "0:24")
+      if (!timeStr) {
+        const metaEl = bubble.querySelector?.("[data-testid='msg-meta']");
+        if (metaEl) {
+          timeStr = normalizeTimeText(metaEl.textContent || "");
+        }
+      }
+      if (!timeStr) {
+        const spans = Array.from(bubble.querySelectorAll?.("span") || []);
+        for (let i = spans.length - 1; i >= 0; i--) {
+          const span = spans[i];
+          if (span.children.length > 0) continue;
+          const txt = (span.textContent || "").trim();
+          if (/^\d{1,2}:\d{2}(\s?[AP]M)?$/i.test(txt)) {
+            const candidate = normalizeTimeText(txt);
+            if (candidate) {
+              timeStr = candidate;
+              break;
+            }
+          }
+        }
+      }
+
+      // 3) Date divider above this message row
+      if (!dateObj) {
+        let row = bubble.closest?.("[role='row']") || bubble;
+        let steps = 0;
+        while (row && steps < 100) {
+          row = row.previousElementSibling;
+          steps++;
+          if (!row) break;
+          if (row.querySelector?.(".message-in, .message-out")) continue;
+          const txt = (row.textContent || "").trim();
+          if (txt && txt.length <= 32) {
+            const parsed = parseDateLabel(txt);
+            if (parsed) {
+              dateObj = parsed;
+              break;
+            }
+          }
+        }
+      }
+
+      // 4) Group sender inside bubble
+      if (!sender && !isOutgoing) {
+        const senderSelectors = [
+          "[data-testid='author']",
+          "[data-testid='msg-author']",
+          "span[role='button'][dir='auto']",
+        ];
+        for (const sel of senderSelectors) {
+          const el = bubble.querySelector?.(sel);
+          const txt = el?.textContent?.trim();
+          if (txt && !/^\d{1,2}:\d{2}/.test(txt)) {
+            sender = txt.slice(0, 60);
+            break;
+          }
+        }
+      }
+    }
+
+    if (!sender) {
+      sender = isOutgoing ? "Ich" : chatTitle;
+    }
+
+    let messageDatetime = null;
+    if (dateObj && timeStr) {
+      messageDatetime = `${formatDateDe(dateObj)}, ${timeStr}`;
+    } else if (timeStr) {
+      messageDatetime = `${formatDateDe(new Date())}, ${timeStr}`;
+    } else if (dateObj) {
+      messageDatetime = formatDateDe(dateObj);
+    }
+
+    return { sender, messageDatetime, isOutgoing };
+  }
+
+  function extractTelegramMetadata(bubble, chatTitle, src) {
+    let sender = null;
+    let dateObj = null;
+    let timeStr = null;
+    const isOutgoing = Boolean(
+      bubble &&
+        (bubble.matches?.(".is-out, .own") || bubble.closest?.(".is-out, .own"))
+    );
+
+    if (bubble) {
+      // 1) Telegram Web K puts Unix seconds in data-timestamp on .bubble
+      const tsHolder = bubble.hasAttribute?.("data-timestamp")
+        ? bubble
+        : bubble.closest?.("[data-timestamp]") || bubble.querySelector?.("[data-timestamp]");
+      const rawTs = tsHolder?.getAttribute("data-timestamp");
+      if (rawTs && /^\d{9,13}$/.test(rawTs)) {
+        const num = Number(rawTs);
+        const ms = rawTs.length >= 12 ? num : num * 1000;
+        const d = new Date(ms);
+        if (!Number.isNaN(d.getTime())) {
+          dateObj = d;
+          timeStr = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+        }
+      }
+
+      // 2) Visible time element (Web K & Web A)
+      if (!timeStr) {
+        const timeEl = bubble.querySelector?.(
+          ".time-inner, .message-time, .MessageMeta .message-time, .time"
+        );
+        if (timeEl) {
+          const titleAttr = timeEl.getAttribute("title") || timeEl.parentElement?.getAttribute("title") || "";
+          if (titleAttr) {
+            const parsedTitleDate = Date.parse(titleAttr);
+            if (!Number.isNaN(parsedTitleDate)) {
+              const d = new Date(parsedTitleDate);
+              dateObj = d;
+              timeStr = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+            }
+          }
+          if (!timeStr) {
+            timeStr = normalizeTimeText(timeEl.textContent || "");
+          }
+        }
+      }
+
+      // 3) Date group header above message (Web K & Web A)
+      if (!dateObj) {
+        const dateGroup = bubble.closest?.(".bubbles-date-group, .message-date-group");
+        const dateHeader = dateGroup?.querySelector?.(
+          ".bubble.is-date, .sticky-date, .service-msg, [class*='sticky-date']"
+        );
+        if (dateHeader) {
+          dateObj = parseDateLabel(dateHeader.textContent || "");
+        }
+      }
+
+      // 4) Group / forwarded sender inside bubble
+      if (!isOutgoing) {
+        const senderSelectors = [
+          ".name .peer-title",
+          ".bubble-name .peer-title",
+          ".message-title",
+          ".sender-title",
+          ".SenderName",
+          ".peer-title",
+        ];
+        for (const sel of senderSelectors) {
+          const el = bubble.querySelector?.(sel);
+          const txt = el?.textContent?.trim();
+          if (txt && !/^\d{1,2}:\d{2}/.test(txt)) {
+            sender = txt.slice(0, 60);
+            break;
+          }
+        }
+      }
+    }
+
+    // 5) Fallback: check Telegram stream URL filename like audio_2026-12-15_14-23-05.ogg
+    if (!dateObj && src) {
+      try {
+        const decoded = decodeURIComponent(src);
+        const fnMatch = /(\d{4})-(\d{2})-(\d{2})[_T-](\d{2})-(\d{2})/.exec(decoded);
+        if (fnMatch) {
+          dateObj = new Date(
+            Number(fnMatch[1]),
+            Number(fnMatch[2]) - 1,
+            Number(fnMatch[3]),
+            Number(fnMatch[4]),
+            Number(fnMatch[5])
+          );
+          if (!timeStr) {
+            timeStr = `${fnMatch[4]}:${fnMatch[5]}`;
+          }
+        }
+      } catch {
+        // Ignore malformed URI
+      }
+    }
+
+    if (!sender) {
+      sender = isOutgoing ? "Ich" : chatTitle;
+    }
+
+    let messageDatetime = null;
+    if (dateObj && timeStr) {
+      messageDatetime = `${formatDateDe(dateObj)}, ${timeStr}`;
+    } else if (timeStr) {
+      messageDatetime = `${formatDateDe(new Date())}, ${timeStr}`;
+    } else if (dateObj) {
+      messageDatetime = formatDateDe(dateObj);
+    }
+
+    return { sender, messageDatetime, isOutgoing };
+  }
+
+  function extractMessageMetadata(mediaEl, src) {
+    const site = detectSite();
+    const chatTitle = detectChatTitle();
+
+    let bubble = findBubbleFromNode(mediaEl);
+    if (!bubble && lastClickedBubble && Date.now() - lastClickedBubble.at <= 15000) {
+      bubble = lastClickedBubble.el;
+    }
+
+    if (site === "whatsapp") {
+      return { chatTitle, ...extractWhatsappMetadata(bubble, chatTitle) };
+    }
+    if (site === "telegram") {
+      return { chatTitle, ...extractTelegramMetadata(bubble, chatTitle, src) };
+    }
+    return {
+      chatTitle,
+      sender: chatTitle,
+      messageDatetime: formatDateTimeDe(new Date()),
+      isOutgoing: false,
+    };
+  }
+
   function serializeClipMeta(clip) {
     return {
       id: clip.id,
       source: clip.source,
+      sender: clip.sender,
       chatTitle: clip.chatTitle,
+      messageDatetime: clip.messageDatetime,
+      isOutgoing: clip.isOutgoing,
       mimeType: clip.mimeType,
       sizeBytes: clip.sizeBytes,
       durationSec: clip.durationSec,
@@ -209,13 +615,14 @@
     );
   }
 
-  function registerClip({ key, blob, mimeType, durationSec, method }) {
+  function registerClip({ key, blob, mimeType, durationSec, method, mediaEl, src }) {
     if (!blob || blob.size < MIN_AUDIO_BYTES || blob.size > MAX_BLOB_BYTES) {
       return null;
     }
 
     lastCaptureError = null;
     const now = Date.now();
+    const meta = extractMessageMetadata(mediaEl || null, src || "");
     const cleanDuration =
       typeof durationSec === "number" && Number.isFinite(durationSec) && durationSec > 0
         ? Math.round(durationSec * 10) / 10
@@ -232,9 +639,10 @@
       if (cleanDuration !== null) {
         existing.durationSec = cleanDuration;
       }
-      if (!existing.chatTitle) {
-        existing.chatTitle = detectChatTitle();
-      }
+      if (meta.sender) existing.sender = meta.sender;
+      if (meta.chatTitle) existing.chatTitle = meta.chatTitle;
+      if (meta.messageDatetime) existing.messageDatetime = meta.messageDatetime;
+      existing.isOutgoing = meta.isOutgoing;
       clips.splice(existingIdx, 1);
       clips.unshift(existing);
       emitClipCaptured(existing);
@@ -245,7 +653,10 @@
       id: `clip-${now}-${++clipCounter}`,
       key,
       source: detectSite(),
-      chatTitle: detectChatTitle(),
+      sender: meta.sender || meta.chatTitle || null,
+      chatTitle: meta.chatTitle || null,
+      messageDatetime: meta.messageDatetime || formatDateTimeDe(new Date(now)),
+      isOutgoing: Boolean(meta.isOutgoing),
       mimeType: mimeType || blob.type || "audio/ogg",
       sizeBytes: blob.size,
       durationSec: cleanDuration,
@@ -484,6 +895,8 @@
         mimeType,
         durationSec: Number.isFinite(audioEl.duration) ? audioEl.duration : null,
         method: isTelegramStreamUrl(src) ? "telegram-stream" : "audio-element",
+        mediaEl: audioEl,
+        src,
       });
 
       if (clip && (!Number.isFinite(audioEl.duration) || audioEl.duration <= 0)) {
