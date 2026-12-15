@@ -28,7 +28,7 @@
     });
   }
 
-  window.addEventListener("message", (event) => {
+  function handleWindowMessage(event) {
     if (event.source !== window) return;
     const msg = event.data;
     if (!msg || msg.__vt_channel !== CHANNEL || msg.direction !== "from-page") {
@@ -44,15 +44,25 @@
     }
 
     if (msg.type === "VT_CLIP_CAPTURED") {
-      chrome.runtime
-        .sendMessage({
-          type: "CLIP_CAPTURED",
-          clip: msg.clip,
-          count: msg.count,
-        })
-        .catch(() => {});
+      if (!chrome.runtime?.id) {
+        window.removeEventListener("message", handleWindowMessage);
+        return;
+      }
+      try {
+        chrome.runtime
+          .sendMessage({
+            type: "CLIP_CAPTURED",
+            clip: msg.clip,
+            count: msg.count,
+          })
+          .catch(() => {});
+      } catch {
+        window.removeEventListener("message", handleWindowMessage);
+      }
     }
-  });
+  }
+
+  window.addEventListener("message", handleWindowMessage);
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message || typeof message.type !== "string") {
