@@ -42,7 +42,9 @@
     {
       "matches": [
         "https://web.whatsapp.com/*",
-        "https://web.telegram.org/*"
+        "https://web.telegram.org/*",
+        "https://webk.telegram.org/*",
+        "https://webz.telegram.org/*"
       ],
       "js": [
         "page-hook.js"
@@ -53,7 +55,9 @@
     {
       "matches": [
         "https://web.whatsapp.com/*",
-        "https://web.telegram.org/*"
+        "https://web.telegram.org/*",
+        "https://webk.telegram.org/*",
+        "https://webz.telegram.org/*"
       ],
       "js": [
         "bridge.js"

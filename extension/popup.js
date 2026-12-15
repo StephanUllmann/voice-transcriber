@@ -3,6 +3,8 @@
 const SUPPORTED_PREFIXES = [
   "https://web.whatsapp.com/",
   "https://web.telegram.org/",
+  "https://webk.telegram.org/",
+  "https://webz.telegram.org/",
 ];
 
 const serverPill = document.getElementById("server-pill");
@@ -206,7 +208,12 @@ async function init() {
     const res = await chrome.tabs.sendMessage(currentTabId, { type: "GET_CLIPS" });
     if (res?.ok && Array.isArray(res.clips)) {
       currentClips = res.clips;
-      tabNotice.classList.add("hidden");
+      if (currentClips.length === 0 && res.lastCaptureError) {
+        tabNotice.textContent = `Hinweis: ${res.lastCaptureError}`;
+        tabNotice.classList.remove("hidden");
+      } else {
+        tabNotice.classList.add("hidden");
+      }
     } else {
       currentClips = [];
       tabNotice.textContent =

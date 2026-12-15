@@ -2,9 +2,10 @@
   "use strict";
 
   const CHANNEL = "voice-transcriber-v1";
-  const MAX_BLOBS = 40;
+  const MAX_BLOBS = 50;
   const MAX_CLIPS = 8;
   const MAX_BLOB_BYTES = 50 * 1024 * 1024;
+  const MAX_RANGE_CHUNKS = 64;
   const MIN_AUDIO_BYTES = 512;
   const MIN_NON_BLOB_DURATION_SEC = 1.0;
   const MIN_WEBAUDIO_DURATION_SEC = 0.8;
@@ -21,13 +22,37 @@
   /** @type {Map<string, { blob: Blob, createdAt: number }>} */
   const blobRegistry = new Map();
 
+  /** @type {Map<string, MediaSource>} */
+  const mediaSourceByUrl = new Map();
+
+  /** @type {WeakMap<MediaSource, { mimeType: string, chunks: Uint8Array[], totalBytes: number }>} */
+  const mseBuffers = new WeakMap();
+
   /** @type {WeakMap<AudioBuffer, { bytes: ArrayBuffer, mimeType: string }>} */
   const decodedBuffers = new WeakMap();
+
+  /** @type {WeakSet<HTMLMediaElement>} */
+  const watchedMedia = new WeakSet();
+
+  /** @type {Set<HTMLMediaElement>} */
+  const recentMediaElements = new Set();
+
+  /** @type {Map<string, Promise<void>>} */
+  const inflightCaptures = new Map();
 
   /** @type {Array<{ id: string, key: string, source: string, chatTitle: string | null, mimeType: string, sizeBytes: number, durationSec: number | null, capturedAt: number, method: string, blob: Blob }>} */
   const clips = [];
 
   let clipCounter = 0;
+  let lastCaptureError = null;
+
+  function debugLog(...args) {
+    try {
+      console.debug("[VoiceTranscriber]", ...args);
+    } catch {
+      // Ignore console errors
+    }
+  }
 
   function detectSite() {
     const host = location.hostname.toLowerCase();
@@ -124,11 +149,38 @@
     return false;
   }
 
+  function isTelegramStreamUrl(url) {
+    return /\/(stream|progressive)\//i.test(url);
+  }
+
   function isLikelyUiSoundUrl(url) {
-    if (!url || url.startsWith("blob:")) return false;
-    return /(notification|ding|ringtone|incoming|outgoing|message_sent|sound|beep|click)/i.test(
-      url
-    );
+    if (!url || url.startsWith("blob:") || isTelegramStreamUrl(url)) {
+      return false;
+    }
+    try {
+      const parsed = new URL(url, location.href);
+      const path = parsed.pathname.toLowerCase();
+      return /(notification|ding|ringtone|message_sent|sound_effect|beep|click|call_ring|group_call)[^/]*\.(mp3|wav|ogg|m4a)$/i.test(
+        path
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function isCapturableMediaElement(el) {
+    if (!(el instanceof HTMLMediaElement)) return false;
+    if (el.tagName === "AUDIO") return true;
+    // Allow unmuted, non-looping videos (e.g. Telegram round video notes) while ignoring GIFs/stickers
+    if (el.tagName === "VIDEO") {
+      return !el.muted && !el.loop;
+    }
+    return false;
+  }
+
+  function getMediaSrc(el) {
+    const sourceChild = el.querySelector?.("source");
+    return el.currentSrc || el.src || sourceChild?.src || "";
   }
 
   function serializeClipMeta(clip) {
@@ -162,6 +214,7 @@
       return null;
     }
 
+    lastCaptureError = null;
     const now = Date.now();
     const cleanDuration =
       typeof durationSec === "number" && Number.isFinite(durationSec) && durationSec > 0
@@ -172,6 +225,10 @@
     if (existingIdx !== -1) {
       const existing = clips[existingIdx];
       existing.capturedAt = now;
+      if (blob.size > existing.sizeBytes) {
+        existing.blob = blob;
+        existing.sizeBytes = blob.size;
+      }
       if (cleanDuration !== null) {
         existing.durationSec = cleanDuration;
       }
@@ -202,8 +259,107 @@
       clips.pop();
     }
 
+    debugLog("Captured clip", clip.method, clip.mimeType, clip.sizeBytes, "bytes");
     emitClipCaptured(clip);
     return clip;
+  }
+
+  function parseContentRange(header) {
+    if (!header) return null;
+    const match = /bytes\s+(\d+)-(\d+)\/(\d+|\*)/i.exec(header);
+    if (!match) return null;
+    const start = Number(match[1]);
+    const end = Number(match[2]);
+    const total = match[3] === "*" ? null : Number(match[3]);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+    return { start, end, total };
+  }
+
+  async function fetchFullAudioBlob(src) {
+    // 1) Check preserved blob registry (immune to URL.revokeObjectURL)
+    const fromRegistry = blobRegistry.get(src)?.blob;
+    if (fromRegistry && fromRegistry.size >= MIN_AUDIO_BYTES) {
+      return fromRegistry;
+    }
+
+    // 2) Check captured MediaSource buffers (MSE playback)
+    const ms = mediaSourceByUrl.get(src);
+    if (ms) {
+      const rec = mseBuffers.get(ms);
+      if (rec && rec.chunks.length > 0 && rec.totalBytes >= MIN_AUDIO_BYTES) {
+        return new Blob(rec.chunks, { type: rec.mimeType || "audio/ogg" });
+      }
+    }
+
+    // 3) Fetch URL (supports blob:, Telegram SW /stream/ and /progressive/ with 206 Range chunks)
+    const isStream = isTelegramStreamUrl(src);
+    let res;
+    try {
+      res = await fetch(src, {
+        credentials: "include",
+        headers: isStream ? { Range: "bytes=0-" } : undefined,
+      });
+    } catch (err) {
+      lastCaptureError = `Audio-Quelle konnte nicht geladen werden (${err?.message || err})`;
+      debugLog("fetch failed for", src, err);
+      return null;
+    }
+
+    if (!res.ok && !isStream) {
+      // Retry with Range header in case a Service Worker requires it
+      try {
+        res = await fetch(src, {
+          credentials: "include",
+          headers: { Range: "bytes=0-" },
+        });
+      } catch (err) {
+        lastCaptureError = `Audio-Quelle konnte nicht geladen werden (${err?.message || err})`;
+        return null;
+      }
+    }
+
+    if (!res.ok) {
+      lastCaptureError = `Audio-Quelle antwortete mit HTTP ${res.status}`;
+      debugLog("fetch HTTP error", res.status, src);
+      return null;
+    }
+
+    const contentType = res.headers.get("Content-Type") || "";
+    const firstBuf = await res.arrayBuffer();
+    if (firstBuf.byteLength === 0) {
+      return null;
+    }
+
+    // If Service Worker returned only a partial chunk (206), fetch remaining ranges
+    if (res.status === 206) {
+      const rangeInfo = parseContentRange(res.headers.get("Content-Range"));
+      if (
+        rangeInfo &&
+        rangeInfo.total !== null &&
+        rangeInfo.total <= MAX_BLOB_BYTES &&
+        rangeInfo.end + 1 < rangeInfo.total
+      ) {
+        const chunks = [new Uint8Array(firstBuf)];
+        let nextOffset = rangeInfo.start + firstBuf.byteLength;
+        let iterations = 0;
+
+        while (nextOffset < rangeInfo.total && iterations < MAX_RANGE_CHUNKS) {
+          iterations++;
+          const nextRes = await fetch(src, {
+            credentials: "include",
+            headers: { Range: `bytes=${nextOffset}-${rangeInfo.total - 1}` },
+          });
+          if (!nextRes.ok) break;
+          const part = await nextRes.arrayBuffer();
+          if (part.byteLength === 0) break;
+          chunks.push(new Uint8Array(part));
+          nextOffset += part.byteLength;
+        }
+        return new Blob(chunks, { type: contentType || "audio/ogg" });
+      }
+    }
+
+    return new Blob([firstBuf], { type: contentType || "audio/ogg" });
   }
 
   function audioBufferToWavBlob(audioBuffer) {
@@ -211,7 +367,6 @@
     const sampleRate = audioBuffer.sampleRate;
     const numChannels = audioBuffer.numberOfChannels;
 
-    // Downmix to mono 16-bit PCM to keep transfer small and clean for transcription
     const mono = new Float32Array(numSamples);
     for (let ch = 0; ch < numChannels; ch++) {
       const data = audioBuffer.getChannelData(ch);
@@ -235,8 +390,8 @@
     writeStr(8, "WAVE");
     writeStr(12, "fmt ");
     view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true); // PCM
-    view.setUint16(22, 1, true); // Mono
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
     view.setUint32(24, sampleRate, true);
     view.setUint32(28, sampleRate * 2, true);
     view.setUint16(32, 2, true);
@@ -266,7 +421,92 @@
     return btoa(parts.join(""));
   }
 
-  // 1) Hook URL.createObjectURL to preserve audio blobs even if later revoked
+  function trackMediaElement(el) {
+    if (!(el instanceof HTMLMediaElement)) return;
+    if (watchedMedia.has(el)) return;
+    watchedMedia.add(el);
+
+    recentMediaElements.add(el);
+    if (recentMediaElements.size > 24) {
+      const oldest = recentMediaElements.values().next().value;
+      recentMediaElements.delete(oldest);
+    }
+
+    const onActive = () => {
+      if (isCapturableMediaElement(el)) {
+        captureFromAudioElement(el);
+      }
+    };
+    el.addEventListener("play", onActive);
+    el.addEventListener("playing", onActive);
+    el.addEventListener("loadeddata", () => {
+      if (isCapturableMediaElement(el) && (!el.paused || el.autoplay)) {
+        captureFromAudioElement(el);
+      }
+    });
+  }
+
+  async function captureFromAudioElement(audioEl) {
+    trackMediaElement(audioEl);
+    const src = getMediaSrc(audioEl);
+    if (!src || isLikelyUiSoundUrl(src)) {
+      return;
+    }
+
+    const isBlobOrStream = src.startsWith("blob:") || isTelegramStreamUrl(src);
+    const initialDuration = audioEl.duration;
+
+    if (
+      !isBlobOrStream &&
+      Number.isFinite(initialDuration) &&
+      initialDuration > 0 &&
+      initialDuration < MIN_NON_BLOB_DURATION_SEC
+    ) {
+      return;
+    }
+
+    if (inflightCaptures.has(src)) {
+      return inflightCaptures.get(src);
+    }
+
+    const task = (async () => {
+      const blob = await fetchFullAudioBlob(src);
+      if (!blob || blob.size < MIN_AUDIO_BYTES) {
+        return;
+      }
+
+      const headerSlice = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
+      const mimeType = detectMimeFromBytes(headerSlice, blob.type);
+
+      const clip = registerClip({
+        key: `media:${src}`,
+        blob,
+        mimeType,
+        durationSec: Number.isFinite(audioEl.duration) ? audioEl.duration : null,
+        method: isTelegramStreamUrl(src) ? "telegram-stream" : "audio-element",
+      });
+
+      if (clip && (!Number.isFinite(audioEl.duration) || audioEl.duration <= 0)) {
+        const updateDuration = () => {
+          if (Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
+            clip.durationSec = Math.round(audioEl.duration * 10) / 10;
+            emitClipCaptured(clip);
+          }
+        };
+        audioEl.addEventListener("loadedmetadata", updateDuration, { once: true });
+        audioEl.addEventListener("durationchange", updateDuration, { once: true });
+      }
+    })();
+
+    inflightCaptures.set(src, task);
+    try {
+      await task;
+    } finally {
+      inflightCaptures.delete(src);
+    }
+  }
+
+  // 1) Hook URL.createObjectURL for Blobs and MediaSources
   const origCreateObjectURL = URL.createObjectURL.bind(URL);
   URL.createObjectURL = function patchedCreateObjectURL(obj) {
     const url = origCreateObjectURL(obj);
@@ -277,6 +517,12 @@
           const oldestKey = blobRegistry.keys().next().value;
           blobRegistry.delete(oldestKey);
         }
+      } else if (typeof MediaSource !== "undefined" && obj instanceof MediaSource) {
+        mediaSourceByUrl.set(url, obj);
+        while (mediaSourceByUrl.size > 12) {
+          const oldestKey = mediaSourceByUrl.keys().next().value;
+          mediaSourceByUrl.delete(oldestKey);
+        }
       }
     } catch {
       // Never break page behavior
@@ -284,11 +530,50 @@
     return url;
   };
 
-  // 2) Hook HTMLMediaElement.prototype.play (covers Telegram Web K/A and standard WhatsApp Web)
+  // 2) Hook MediaSource / SourceBuffer for MSE-based audio streams
+  if (typeof MediaSource !== "undefined" && MediaSource.prototype?.addSourceBuffer) {
+    const origAddSourceBuffer = MediaSource.prototype.addSourceBuffer;
+    MediaSource.prototype.addSourceBuffer = function patchedAddSourceBuffer(mimeType) {
+      const sb = origAddSourceBuffer.call(this, mimeType);
+      try {
+        const lower = String(mimeType || "").toLowerCase();
+        if (lower.startsWith("audio/") || lower.includes("opus") || lower.includes("mp4a")) {
+          const rec = { mimeType: lower.split(";")[0] || "audio/ogg", chunks: [], totalBytes: 0 };
+          mseBuffers.set(this, rec);
+          const origAppend = sb.appendBuffer.bind(sb);
+          sb.appendBuffer = function patchedAppendBuffer(data) {
+            try {
+              if (rec.totalBytes < MAX_BLOB_BYTES) {
+                const view =
+                  data instanceof ArrayBuffer
+                    ? new Uint8Array(data.slice(0))
+                    : ArrayBuffer.isView(data)
+                      ? new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength))
+                      : null;
+                if (view && view.byteLength > 0) {
+                  rec.chunks.push(view);
+                  rec.totalBytes += view.byteLength;
+                }
+              }
+            } catch {
+              // Ignore
+            }
+            return origAppend(data);
+          };
+        }
+      } catch {
+        // Ignore
+      }
+      return sb;
+    };
+  }
+
+  // 3) Hook HTMLMediaElement.prototype.play (explicit JS playback)
   const origPlay = HTMLMediaElement.prototype.play;
   HTMLMediaElement.prototype.play = function patchedPlay(...args) {
     try {
-      if (this.tagName === "AUDIO") {
+      trackMediaElement(this);
+      if (isCapturableMediaElement(this)) {
         captureFromAudioElement(this);
       }
     } catch {
@@ -297,64 +582,57 @@
     return origPlay.apply(this, args);
   };
 
-  async function captureFromAudioElement(audioEl) {
-    const sourceChild = audioEl.querySelector?.("source");
-    const src = audioEl.currentSrc || audioEl.src || sourceChild?.src || "";
-    if (!src || isLikelyUiSoundUrl(src)) {
-      return;
-    }
-
-    const isBlob = src.startsWith("blob:");
-    const initialDuration = audioEl.duration;
-
-    if (
-      !isBlob &&
-      Number.isFinite(initialDuration) &&
-      initialDuration > 0 &&
-      initialDuration < MIN_NON_BLOB_DURATION_SEC
-    ) {
-      return;
-    }
-
-    let blob = blobRegistry.get(src)?.blob || null;
-    if (!blob) {
-      try {
-        const res = await fetch(src);
-        if (!res.ok) return;
-        blob = await res.blob();
-      } catch {
-        return;
-      }
-    }
-
-    if (!blob || blob.size < MIN_AUDIO_BYTES) {
-      return;
-    }
-
-    const headerSlice = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
-    const mimeType = detectMimeFromBytes(headerSlice, blob.type);
-
-    const clip = registerClip({
-      key: `media:${src}`,
-      blob,
-      mimeType,
-      durationSec: Number.isFinite(audioEl.duration) ? audioEl.duration : null,
-      method: "audio-element",
-    });
-
-    if (clip && (!Number.isFinite(audioEl.duration) || audioEl.duration <= 0)) {
-      const updateDuration = () => {
-        if (Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
-          clip.durationSec = Math.round(audioEl.duration * 10) / 10;
-          emitClipCaptured(clip);
+  // 4) Hook HTMLMediaElement.prototype.src setter (catches detached <audio> with autoplay=true)
+  const srcDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "src");
+  if (srcDesc?.set && srcDesc?.get) {
+    Object.defineProperty(HTMLMediaElement.prototype, "src", {
+      configurable: true,
+      enumerable: srcDesc.enumerable,
+      get() {
+        return srcDesc.get.call(this);
+      },
+      set(value) {
+        trackMediaElement(this);
+        srcDesc.set.call(this, value);
+        if (value && isCapturableMediaElement(this) && (this.autoplay || !this.paused)) {
+          captureFromAudioElement(this);
         }
-      };
-      audioEl.addEventListener("loadedmetadata", updateDuration, { once: true });
-      audioEl.addEventListener("durationchange", updateDuration, { once: true });
-    }
+      },
+    });
   }
 
-  // 3) Hook BaseAudioContext.prototype.decodeAudioData (Web Audio API path)
+  // 5) Hook Element.prototype.setAttribute for src on <audio>/<video>
+  const origSetAttribute = Element.prototype.setAttribute;
+  Element.prototype.setAttribute = function patchedSetAttribute(name, value) {
+    origSetAttribute.call(this, name, value);
+    try {
+      if (
+        typeof name === "string" &&
+        name.toLowerCase() === "src" &&
+        this instanceof HTMLMediaElement
+      ) {
+        trackMediaElement(this);
+      }
+    } catch {
+      // Ignore
+    }
+  };
+
+  // 6) Capture-phase document listeners for DOM-attached media elements (autoplay, native controls)
+  for (const evt of ["play", "playing"]) {
+    document.addEventListener(
+      evt,
+      (event) => {
+        const target = event.target;
+        if (target instanceof HTMLMediaElement && isCapturableMediaElement(target)) {
+          captureFromAudioElement(target);
+        }
+      },
+      true
+    );
+  }
+
+  // 7) Hook BaseAudioContext.prototype.decodeAudioData (Web Audio API path)
   const AudioCtxBase =
     typeof BaseAudioContext !== "undefined"
       ? BaseAudioContext
@@ -405,7 +683,7 @@
     };
   }
 
-  // 4) Hook AudioBufferSourceNode.prototype.start (captures live WebAudio & WASM Opus playback)
+  // 8) Hook AudioBufferSourceNode.prototype.start (captures live WebAudio & WASM Opus playback)
   if (typeof AudioBufferSourceNode !== "undefined" && AudioBufferSourceNode.prototype?.start) {
     const origStart = AudioBufferSourceNode.prototype.start;
     AudioBufferSourceNode.prototype.start = function patchedStart(...args) {
@@ -443,7 +721,28 @@
     };
   }
 
-  // 5) Respond to requests from isolated bridge.js
+  async function scanExistingMediaElements() {
+    const candidates = new Set(recentMediaElements);
+    for (const el of document.querySelectorAll("audio, video")) {
+      candidates.add(el);
+    }
+    const jobs = [];
+    for (const el of candidates) {
+      if (!isCapturableMediaElement(el)) continue;
+      const src = getMediaSrc(el);
+      if (!src) continue;
+      const hasPlayed =
+        !el.paused || el.currentTime > 0 || (el.played && el.played.length > 0);
+      if (hasPlayed || el.tagName === "AUDIO") {
+        jobs.push(captureFromAudioElement(el));
+      }
+    }
+    if (jobs.length > 0) {
+      await Promise.allSettled(jobs);
+    }
+  }
+
+  // 9) Respond to requests from isolated bridge.js
   window.addEventListener("message", async (event) => {
     if (event.source !== window) return;
     const msg = event.data;
@@ -464,22 +763,37 @@
     };
 
     if (msg.type === "VT_GET_CLIPS") {
+      if (inflightCaptures.size > 0) {
+        await Promise.allSettled(inflightCaptures.values());
+      }
+      if (clips.length === 0) {
+        await scanExistingMediaElements();
+      }
       reply({
         ok: true,
         site: detectSite(),
         clips: clips.map(serializeClipMeta),
+        lastCaptureError,
       });
       return;
     }
 
     if (msg.type === "VT_GET_CLIP_DATA") {
+      if (inflightCaptures.size > 0) {
+        await Promise.allSettled(inflightCaptures.values());
+      }
+      if (clips.length === 0) {
+        await scanExistingMediaElements();
+      }
       const clip = msg.clipId
         ? clips.find((c) => c.id === msg.clipId)
         : clips[0];
       if (!clip) {
         reply({
           ok: false,
-          error: "Keine gestartete Sprachnachricht gefunden. Tippe zuerst kurz auf Play.",
+          error:
+            lastCaptureError ||
+            "Keine gestartete Sprachnachricht gefunden. Tippe zuerst kurz auf Play.",
         });
         return;
       }

@@ -4,6 +4,8 @@ const DEFAULT_SERVER_URL = "http://127.0.0.1:8765";
 const SUPPORTED_URL_PREFIXES = [
   "https://web.whatsapp.com/",
   "https://web.telegram.org/",
+  "https://webk.telegram.org/",
+  "https://webz.telegram.org/",
 ];
 
 const tabClipCounts = new Map();
