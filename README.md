@@ -62,3 +62,14 @@ Umgebungsvariablen für den Server:
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+## Lizenz
+
+Der Code steht unter der [MIT-Lizenz](LICENSE).
+
+Diese Programme und Modelle ruft er nur auf. Sie sind nicht enthalten, werden getrennt installiert und haben eigene Lizenzen:
+
+- [voxtype](https://github.com/peteonrails/voxtype): MIT
+- [Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) von NVIDIA: CC BY 4.0
+- [FFmpeg](https://ffmpeg.org/legal.html): LGPL oder GPL, je nach Build
+- Optional [Ollama](https://github.com/ollama/ollama): MIT, mit [Llama 3.2](https://www.llama.com/llama3_2/license/): Llama 3.2 Community License
